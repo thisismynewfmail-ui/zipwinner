@@ -485,5 +485,43 @@ class WddmReserve(unittest.TestCase):
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
 
 
+
+class BuildKey(unittest.TestCase):
+    """`qwen4_build` (opt-in, ZipWinner): a config whose model_name is the file's own name still runs as the GGUF build it names."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mtp = Path(self.tmp.name) / "mtp-rt"
+        self.mtp.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cfg(self, **kw):
+        return {**GGUF, "model_name": "qwen4-35b-a3b-uncensored-q4_k_m", F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "on", **kw}
+
+    def test_the_key_names_only_a_gguf_build(self):
+        self.assertEqual(K.build_of(self.cfg(qwen4_build="UD-Q4_K_XL")), "UD-Q4_K_XL")
+        self.assertIsNone(K.build_of(self.cfg()))
+        self.assertIsNone(K.build_of(self.cfg(qwen4_build="Compact")))            # a .strata build is never taken from this key
+        self.assertEqual(K.build_of({**GGUF}), "UD-Q4_K_XL")                       # the model name still wins
+        self.assertIsNone(K.build_of(None))
+
+    def test_with_the_key_pictures_and_the_drafter_go_in_as_for_the_gguf_build(self):
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(self.cfg(qwen4_build="UD-Q4_K_XL"), EXE, announce=False)
+        self.assertIn("--vision", args)
+        self.assertEqual(args[args.index("--mtp") + 1], str(self.mtp))
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args[args.index("--spec") + 1], "3")
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+
+    def test_without_the_key_a_custom_name_is_unchanged(self):
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(self.cfg(), EXE, announce=False)
+        self.assertNotIn("--vision", args)                                          # the old behaviour for an unknown build
+        self.assertNotIn("--mtp", args)
+
+
 if __name__ == "__main__":
     unittest.main()

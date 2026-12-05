@@ -21,6 +21,9 @@ REFERENCE = "component:strata-q4-lite"
 #: run config keys this module turns into flags: removed from the config the generic start sees
 CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
 SPLIT_MARK = "_qwen4_split"           # set on the copy the generic path gets, so it is not unpacked twice
+#: opt-in: the GGUF build a run config with a model name of its own runs as ("UD-Q4_K_XL"; ZipWinner writes it for a Qwen4-35B-A3B GGUF it prepared,
+#: so the API can call the model by its file's name).  Absent in every config Strata writes: those keep naming the build in "model_name".
+BUILD_KEY = "qwen4_build"
 _PROBES: dict = {}
 
 NO_IMAGES_NOTE = ("Qwen4-35B-A3B: this engine does not read images yet (no images=1 in its --info --kv line), so it starts without the picture reader; "
@@ -35,6 +38,17 @@ def is_qwen4(cfg) -> bool:
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     ref = cfg.get("exe")                                  # "component:strata-q4-lite" (the GGUF build) or "component:strata-q4-lite/strata-q4-lite" (a .strata build)
     return cfg.get("arch") == ARCH or ref == REFERENCE or (isinstance(ref, str) and ref.startswith(REFERENCE + "/")) or exe.startswith("strata-q4-lite")
+
+
+def build_of(cfg) -> str | None:
+    """The build a run config runs: the one its "model_name" names, else a GGUF build named by BUILD_KEY, else None (an unknown model)."""
+    from strata_control import qwen4_family
+    cfg = cfg if isinstance(cfg, dict) else {}
+    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    named = cfg.get(BUILD_KEY)
+    if build is None and isinstance(named, str) and qwen4_family.is_gguf_build(named):
+        build = named
+    return build
 
 
 def parse_info(text: str) -> dict:
@@ -103,7 +117,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = build_of(cfg)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
@@ -127,7 +141,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            gguf = qwen4_family.is_gguf_build(build_of(cfg))
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
@@ -241,7 +255,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))
+    return bool(loop) and qwen4_family.loop_ready(build_of(cfg), cfg.get("backend"))
 
 
 REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}
@@ -262,7 +276,7 @@ def engine_serves(cfg: dict, exe: str | None = None) -> bool:
     """THE readiness probe of the engine's server mode (`--serve`).  The GGUF build runs on the qwen4exp engine, which serves: True.  A .strata build runs on the standalone strata-q4-lite engine, which
     has no `--serve` yet: False, unless the table says it has (qwen4_family.STRATA_BUILD_FLAG_READY["serve"]) or the engine's own `--info` line says `serve=1`.  Never raises."""
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name((cfg or {}).get("model_name"))
+    build = build_of(cfg)
     if build is None:                                       # an unknown model (a custom file): the generic start decides
         return True
     if qwen4_family.is_gguf_build(build) or not qwen4_family.uses_standalone_host(build, (cfg or {}).get("backend")):         # the GGUF build and every Mac build run on `strata`, which serves

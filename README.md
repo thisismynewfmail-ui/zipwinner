@@ -9,7 +9,7 @@
 <p align="center">Chat, code and work with images, locally.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
+  <a href="#zipwinner"><b>ZipWinner</b></a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
   <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
   <a href="#help">Help</a> · <a href="#support-strata">Support</a>
 </p>
@@ -22,6 +22,30 @@
 </p>
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+
+<a id="zipwinner"></a>
+
+## ZipWinner
+
+This copy of Strata adds **ZipWinner**: one command that serves a Qwen4-35B-A3B GGUF from a models folder on your graphics
+cards, at `http://<this computer>:8080/v1` (OpenAI and LM Studio routes, with pictures), with settings, themes and a live
+view of the model, all in the terminal. It was made for Linux Mint with two Radeon RX 6800 cards.
+
+Install (Linux x86_64, no administrator rights):
+
+```sh
+curl -fsSL --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/thisismynewfmail-ui/zipwinner/main/install.sh -o install.sh && sh install.sh
+```
+
+Then start it:
+
+```sh
+zipwinner
+```
+
+Put the model's `.gguf` files, with its `mmproj-*.gguf` for pictures, in `~/ZipWinner/models`, for example from
+[OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/main).
+Everything else: [the ZipWinner guide](docs/ZIPWINNER.md).
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
