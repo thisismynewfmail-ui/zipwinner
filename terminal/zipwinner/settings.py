@@ -92,6 +92,8 @@ class Settings:
     pipeline_windows: bool = False         # --pipeline-windows 2 (experimental on RX 6000)
     prefill_chunk: int = 0                 # 0 = auto: 2,048 tokens on 16 GB cards (smaller prompt buffers), else 4,096
     vram_reserve_mib: int = 512
+    pin_gib: int = 0                       # AMD on Linux: the expert arena's page-locked RAM in GiB (STRATA_ARENA_PIN_GIB); 0 = auto, 2 GiB
+                                           # under what the driver allows; a start that ran out of it saves the value that worked here
     extra_args: str = ""                   # more engine flags, as typed
     extra_env: str = ""                    # more environment, NAME=value separated by spaces
     # ---- the screen
@@ -164,7 +166,7 @@ def _check(name: str, value: Any) -> tuple[bool, Any]:
         if isinstance(value, bool) or not isinstance(value, int):
             return False, default
         lo, hi = {"port": (1, 65535), "parallel": (1, 16), "mtp_k": (1, 6), "context": (0, 1048576), "vision_tokens": (0, 4096),
-                  "prefill_chunk": (0, 16384), "vram_reserve_mib": (0, 8192), "log_lines": (50, 5000)}.get(name, (-(1 << 31), 1 << 31))
+                  "prefill_chunk": (0, 16384), "vram_reserve_mib": (0, 8192), "pin_gib": (0, 4096), "log_lines": (50, 5000)}.get(name, (-(1 << 31), 1 << 31))
         ok = lo <= value <= hi and not (name == "prefill_chunk" and 0 < value < 256)
         return ok, value if ok else default
     if isinstance(default, float):

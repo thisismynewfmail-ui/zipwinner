@@ -174,3 +174,59 @@ def test_start_without_a_model_or_with_a_blocker_does_nothing():
         await pilot.pause(0.05)
         assert not app.bench_running
     run(case)
+
+
+def test_a_start_that_ran_out_of_locked_ram_starts_again_and_keeps_the_value(tmp_path, monkeypatch):
+    """The user's failure, in the screen: the first start ends with the engine's [pinned-memory-exhausted] line (2x RX 6800, 64 GB);
+    the screen starts once more with the engine's value, says so in the log, and saves the value once the model is loaded."""
+    from zipwinner import prepare as PR  # noqa: PLC0415
+    from test_zw_runner_bench import PIN_LINE  # noqa: PLC0415
+    log = tmp_path / "engine.log"
+    log.write_text("an earlier start: " + PIN_LINE + "\n")                   # (serve appends: an older failure is not this one)
+    cfg_path = tmp_path / "run.json"
+    cfg = {"env": {"STRATA_ARENA_PIN_GIB": "29", "STRATA_PIN_RESERVE_MIB": "640"}, "log": str(log)}
+    cfg_path.write_text(json.dumps(cfg))
+    monkeypatch.setattr(A.PR, "prepare", lambda plan, settings, machine, **kw: PR.Prepared(config_path=cfg_path, config=dict(cfg), engine=None))
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "cfg = json.load(open(sys.argv[sys.argv.index('--config') + 1]))\n"
+        "if cfg['env']['STRATA_ARENA_PIN_GIB'] != '27':\n"
+        f"    print({PIN_LINE.replace('=29', '=27')!r}, flush=True)\n"
+        "    sys.exit(1)\n"
+        "print('ready: http://0.0.0.0:' + sys.argv[sys.argv.index('--port') + 1], flush=True)\n"
+        "time.sleep(30)\n")
+    monkeypatch.setattr(R, "SERVER", script)
+
+    seen: list[str] = []
+
+    def logged(app) -> str:
+        return "\n".join(seen)
+
+    async def case(app, pilot):
+        shown = app.log_line                                                  # (a log on a hidden tab keeps no lines to read back)
+
+        def keep(source, text_, level="info"):
+            seen.append(text_)
+            shown(source, text_, level)
+        app.log_line = keep
+        app.settings.refresh_s = 0.1
+        app.action_start()
+        for _ in range(300):
+            await pilot.pause(0.05)
+            if app.phase == "idle" and app.pin_retry == 0:
+                break
+        try:
+            assert app.phase == "idle", (app.phase, logged(app))
+            text_ = logged(app)
+            assert "starting again with 27 GiB of the experts locked (was 29 GiB)" in text_
+            assert "saved: 27 GiB of locked RAM for the experts" in text_
+            assert S.load().pin_gib == 27 and app.plan.env["STRATA_ARENA_PIN_GIB"] == "27"
+            assert json.loads(cfg_path.read_text())["env"]["STRATA_ARENA_PIN_GIB"] == "27"
+        finally:
+            app.server.stop(wait=5)
+            for _ in range(20):                                               # the server's last line reaches the screen first
+                await pilot.pause(0.05)
+                if not app.server._reader.is_alive():
+                    break
+    run(case)
