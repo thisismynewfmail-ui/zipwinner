@@ -72,10 +72,12 @@ def test_themes_save_load_delete():
 
 
 # ------------------------------------------------------------------------------------------------ plan
-def two_rx6800(display0=True):
+def two_rx6800(display0=True, gtt=31.4, ttm=31.4):
+    """The user's PC: 64 GB of RAM (62.8 GiB seen), whose amdgpu GTT pool and TTM page limit are half of it by default."""
     m = H.Machine(os_name="Linux Mint 22 (MATE)", cpu_name="AMD Ryzen 5 3600 6-Core Processor", cpu_cores=6, cpu_threads=12, ram_gib=62.8,
-                  ram_free_gib=58.0)
-    m.cards = [H.Card(0, "amd", "Radeon RX 6800", "gfx1030", 15.98, display=display0), H.Card(1, "amd", "Radeon RX 6800", "gfx1030", 15.98, display=False)]
+                  ram_free_gib=58.0, ttm_limit_gib=ttm)
+    m.cards = [H.Card(0, "amd", "Radeon RX 6800", "gfx1030", 15.98, display=display0, gtt_gib=gtt),
+               H.Card(1, "amd", "Radeon RX 6800", "gfx1030", 15.98, display=False, gtt_gib=gtt)]
     return m
 
 
@@ -93,7 +95,7 @@ def test_plan_for_two_rx6800_single_stream(tmp_path):
     assert [c.index for c in plan.cards] == [0, 1]
     assert plan.slots == 1 and plan.prefill == 2048 and plan.kv == "int8"
     assert plan.context == 262144 and plan.context_auto                       # the tiny synthetic trunk fits any context
-    assert plan.env == {"STRATA_SPLIT_OVERLAP": "1", "STRATA_HC_PERSIST": "1"}
+    assert plan.env == {"STRATA_SPLIT_OVERLAP": "1", "STRATA_HC_PERSIST": "1", "STRATA_ARENA_PIN_GIB": "29", "STRATA_PIN_RESERVE_MIB": "640"}
     assert plan.mtp == "on" and plan.mtp_source == "in-file"
     assert plan.mmproj.name == "mmproj-BF16.gguf" and plan.vision_device == "cpu"
     assert plan.reserve_mib == 512 + P.DISPLAY_EXTRA_MIB and plan.reserve_later_mib is None
@@ -179,3 +181,58 @@ def test_draft_layer_source_follows_the_setting(tmp_path):
     assert off.mtp_source is None and not off.notes
     s = S.Settings()
     assert S.update(s, mtp_source="nowhere") and s.mtp_source == "auto"
+
+
+# ------------------------------------------------------------------------------------------------ page-locked RAM (AMD on Linux)
+def test_locked_ram_is_capped_under_the_drivers_limit(tmp_path, monkeypatch):
+    """The user's start on 2x RX 6800 / 64 GB ended with "[pinned-memory-exhausted] ... start again with STRATA_ARENA_PIN_GIB=29":
+    the engine pins its expert arena until the driver refuses.  The plan caps it 2 GiB under the driver's limit from the start."""
+    monkeypatch.setattr(P, "LINUX", True)
+    m = model_in(tmp_path)
+    plan = P.make_plan(m, two_rx6800(), S.Settings())
+    assert plan.env["STRATA_ARENA_PIN_GIB"] == "29" and plan.env["STRATA_PIN_RESERVE_MIB"] == str(P.PIN_RESERVE_MIB)
+    assert plan.pin_gib == 29 and plan.pin_limit_gib == 31.4
+    cfg = P.run_config(plan, P.paths_for(m, tmp_path), S.Settings(), engine_ref="x", lib_dirs=[], vision_exe=None, log=tmp_path / "l")
+    assert cfg["env"]["STRATA_ARENA_PIN_GIB"] == "29"                          # serve passes the run config's env to the engine
+    lines = P.describe(plan)
+    assert any(x.startswith("Locked RAM for the experts: at most 29 GiB") and "allows about 31.4 GiB" in x for x in lines)
+    assert not any("STRATA_ARENA_PIN_GIB" in x for x in lines if x.startswith("Speed switches"))
+    # the smaller of the kernel's TTM limit and the GTT pools; half the RAM when neither could be read
+    assert P.make_plan(m, two_rx6800(gtt=47.1, ttm=31.4), S.Settings()).env["STRATA_ARENA_PIN_GIB"] == "29"
+    assert P.make_plan(m, two_rx6800(gtt=47.1, ttm=47.1), S.Settings()).env["STRATA_ARENA_PIN_GIB"] == "45"
+    assert P.make_plan(m, two_rx6800(gtt=0.0, ttm=0.0), S.Settings()).env["STRATA_ARENA_PIN_GIB"] == "29"   # 62.8 / 2
+    # the person's value (or the one a second start saved) wins, and an explicit environment entry wins over both
+    assert P.make_plan(m, two_rx6800(), S.Settings(pin_gib=20)).env["STRATA_ARENA_PIN_GIB"] == "20"
+    own = P.make_plan(m, two_rx6800(), S.Settings(extra_env="STRATA_ARENA_PIN_GIB=0"))
+    assert own.env["STRATA_ARENA_PIN_GIB"] == "0" and own.pin_gib is None
+
+
+def test_locked_ram_note_when_the_experts_are_bigger_than_the_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "LINUX", True)
+    m = model_in(tmp_path)
+    assert m.expert_bytes > 0                                                  # the synthetic trunk's *_exps tensors
+    monkeypatch.setattr(G.Model, "expert_bytes", property(lambda self: 34 * (1 << 30)))   # a Q8_0-sized arena
+    plan = P.make_plan(m, two_rx6800(), S.Settings())
+    assert any("34.0 GiB" in n and "29 GiB of it is locked" in n for n in plan.notes)
+    assert any(x == "Locked RAM for the experts: at most 29 GiB of their 34.0 GiB; the graphics driver allows about 31.4 GiB"
+               for x in P.describe(plan))
+
+
+def test_no_cap_without_amd_on_linux(tmp_path, monkeypatch):
+    m = model_in(tmp_path)
+    monkeypatch.setattr(P, "LINUX", False)
+    assert "STRATA_ARENA_PIN_GIB" not in P.make_plan(m, two_rx6800(), S.Settings()).env       # Windows: the engine's own 29 GiB rule
+    monkeypatch.setattr(P, "LINUX", True)
+    nv = H.Machine(ram_gib=62.8)
+    nv.cards = [H.Card(0, "nvidia", "RTX 3090", "8.6", 24.0), H.Card(1, "nvidia", "RTX 3090", "8.6", 24.0)]
+    assert nv.pin_limit_gib == 0.0
+    plan = P.make_plan(m, nv, S.Settings())
+    assert "STRATA_ARENA_PIN_GIB" not in plan.env and plan.pin_gib is None     # NVIDIA's Linux driver has no such ceiling
+
+
+def test_pin_setting_range():
+    s = S.Settings()
+    assert S.update(s, pin_gib=-1) and s.pin_gib == 0
+    assert S.update(s, pin_gib=27) == [] and s.pin_gib == 27
+    S.save(s)
+    assert S.load().pin_gib == 27

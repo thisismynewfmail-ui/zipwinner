@@ -248,8 +248,9 @@ def test_command_entry_runs_as_a_module(tmp_path):
     assert out.returncode == 0 and out.stdout.startswith("ZipWinner ")
 
 
-def fake_serving(tmp_path, monkeypatch) -> dict:
-    """`zipwinner serve` with the preparation faked (it records what it was given) and a small script in place of the server."""
+def fake_serving(tmp_path, monkeypatch, config: dict | None = None) -> dict:
+    """`zipwinner serve` with the preparation faked (it records what it was given; the run config holds `config`) and a small
+    script in place of the server."""
     model_folder(tmp_path, monkeypatch)
     from zipwinner import hardware as H
     from zipwinner import prepare as PR
@@ -257,14 +258,14 @@ def fake_serving(tmp_path, monkeypatch) -> dict:
     monkeypatch.setattr(H, "lan_addresses", lambda: ["192.168.1.50"])
     monkeypatch.setattr(CLI.signal, "signal", lambda *a: None)          # keep pytest's own Ctrl+C
     cfg = tmp_path / "run.json"
-    cfg.write_text("{}")
+    cfg.write_text(json.dumps(config or {}))
     seen = {}
 
     def fake_prepare(plan, settings, machine, *, models_dir, emit, cancel):
         seen["cards"] = [c.index for c in plan.cards]
         seen["key"] = settings.api_key
         emit(PR.Event("trunk", text="trunk file: written"))
-        return PR.Prepared(config_path=cfg, config={}, engine=None)
+        return PR.Prepared(config_path=cfg, config=dict(config or {}), engine=None)
     monkeypatch.setattr(PR, "prepare", fake_prepare)
     script = tmp_path / "server.py"
     script.write_text("import sys, time\nprint('ready: http://0.0.0.0:' + sys.argv[sys.argv.index('--port') + 1], flush=True)\ntime.sleep(0.3)\n")
@@ -293,3 +294,78 @@ def test_command_serve_saves_a_new_key_but_not_this_runs_address(tmp_path, monke
     assert f"API key made and saved: {kept.api_key}" in out
     assert (kept.port, kept.host) == (8080, "0.0.0.0")                  # --port and --host are for this run only
     assert "Endpoint (OpenAI and LM Studio): http://127.0.0.1:18094/v1" in out and "192.168.1.50" not in out
+
+
+# ------------------------------------------------------------------------------------------------ out of page-locked RAM
+#: the line that ended the user's start on 2x RX 6800 / 64 GB / Linux Mint (engine/include/strata/core/pin_budget.hpp)
+PIN_LINE = ("strata serve: layer split, stage 2: verify: mapped staging allocation failed [pinned-memory-exhausted] the OS gave no more "
+            "page-locked memory; start again with STRATA_ARENA_PIN_GIB=29 (pin less of the expert arena) or with the low-RAM option")
+
+
+def test_safer_pin_reads_the_engines_own_value():
+    assert R.safer_pin(PIN_LINE, None, 31.4) == 29                            # the user's start (no cap): the engine's value
+    assert R.safer_pin(PIN_LINE.replace("=29", "=27"), 29, 31.4) == 27        # capped at 29 and still short: its lower value
+    assert R.safer_pin(PIN_LINE, 29, 31.4) == 25                              # its value is not under the cap: 4 GiB less
+    bare = "verify: mapped staging allocation failed [pinned-memory-exhausted] the OS gave no more page-locked memory"
+    assert R.safer_pin(bare, None, 31.4) == 29 and R.safer_pin(bare, 20, 0.0) == 16
+    assert R.safer_pin(bare, None, 0.0) is None and R.safer_pin(bare, 6, 31.4) is None     # nothing above 4 GiB left
+    capped = "strata generate: STRATA_ARENA_PIN_GIB=29: the expert arena's pinning is capped\nerror: no card"
+    assert R.safer_pin(capped, 29, 31.4) is None                              # another failure is not retried
+
+
+def test_recent_text_reads_only_this_starts_part_of_the_engine_log(tmp_path):
+    log = tmp_path / "engine.log"
+    log.write_text("an earlier start: " + PIN_LINE + "\n")                    # serve appends every start to one file
+    since = R.log_size(log)
+    with open(log, "a") as f:
+        f.write("error: something else\n")
+    text = R.recent_text(None, log, since)
+    assert "something else" in text and "pinned-memory" not in text and R.safer_pin(text, None, 31.4) is None
+    assert "pinned-memory" in R.recent_text(None, log, 0)
+    assert R.log_size(tmp_path / "none.log") == 0
+
+
+def test_set_config_env_keeps_the_rest_of_the_run_config(tmp_path):
+    p = tmp_path / "run.json"
+    p.write_text(json.dumps({"args": ["--x"], "env": {"STRATA_SPLIT_OVERLAP": "1", "STRATA_ARENA_PIN_GIB": "29"}}))
+    cfg = R.set_config_env(p, {"STRATA_ARENA_PIN_GIB": 27, "STRATA_PIN_RESERVE_MIB": 640})
+    assert cfg == json.loads(p.read_text()) and not list(tmp_path.glob("*.tmp"))
+    assert cfg["args"] == ["--x"]
+    assert cfg["env"] == {"STRATA_SPLIT_OVERLAP": "1", "STRATA_ARENA_PIN_GIB": "27", "STRATA_PIN_RESERVE_MIB": "640"}
+    assert R.pin_of(cfg) == 27 and R.pin_of({"env": {"STRATA_ARENA_PIN_GIB": "0"}}) is None and R.pin_of({}) is None
+
+
+def pin_server(tmp_path, good: str, hint: str) -> None:
+    """A stand-in server that fails as the user's did (the engine naming `hint`) unless the run config locks `good` GiB."""
+    (tmp_path / "server.py").write_text(
+        "import json, sys, time\n"
+        "cfg = json.load(open(sys.argv[sys.argv.index('--config') + 1]))\n"
+        f"if (cfg.get('env') or {{}}).get('STRATA_ARENA_PIN_GIB') != {good!r}:\n"
+        f"    print({PIN_LINE.replace('=29', '=' + hint)!r}, flush=True)\n"
+        "    sys.exit(1)\n"
+        "print('ready: http://0.0.0.0:' + sys.argv[sys.argv.index('--port') + 1], flush=True)\n"
+        "time.sleep(0.3)\n")
+
+
+def test_command_serve_starts_again_with_less_locked_ram_and_keeps_it(tmp_path, monkeypatch, capsys):
+    """The user's failure, replayed: the first start ends with the engine's [pinned-memory-exhausted] line; serve starts once more with
+    the engine's value, which works, and saves it for the next start."""
+    fake_serving(tmp_path, monkeypatch, config={"env": {"STRATA_ARENA_PIN_GIB": "29", "STRATA_PIN_RESERVE_MIB": "640"}})
+    pin_server(tmp_path, "27", hint="27")
+    assert CLI.main(["serve", "--port", "18095"]) == 0
+    out = capsys.readouterr().out
+    assert "starting again with 27 GiB of the experts locked (was 29 GiB)" in out
+    assert "Saved: 27 GiB of locked RAM for the experts" in out and S.load().pin_gib == 27
+    assert json.loads((tmp_path / "run.json").read_text())["env"] == {"STRATA_ARENA_PIN_GIB": "27", "STRATA_PIN_RESERVE_MIB": "640"}
+    assert S.load().port == 8080
+
+
+def test_command_serve_tries_once_and_leaves_other_failures_alone(tmp_path, monkeypatch, capsys):
+    fake_serving(tmp_path, monkeypatch, config={"env": {"STRATA_ARENA_PIN_GIB": "29"}})
+    pin_server(tmp_path, "5", hint="29")                                       # every start fails: one second try (25 GiB), no third
+    assert CLI.main(["serve"]) == 1
+    out = capsys.readouterr().out
+    assert out.count("starting again with") == 1 and "starting again with 25 GiB" in out and S.load().pin_gib == 0
+    (tmp_path / "server.py").write_text("import sys\nprint('error: the engine exited: no card', flush=True)\nsys.exit(3)\n")
+    assert CLI.main(["serve"]) == 1
+    assert "starting again" not in capsys.readouterr().out

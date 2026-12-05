@@ -79,6 +79,8 @@ class ServerProcess:
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
         env.setdefault("PYTHONIOENCODING", "utf-8")
+        with self._lock:
+            self.lines.clear()                        # tail() is this start's lines only
         self.exit_code = None
         self.ready_at = None
         self.started_at = time.time()
@@ -86,7 +88,14 @@ class ServerProcess:
         self.proc = subprocess.Popen(self.command(), cwd=str(TERMINAL), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
                                      start_new_session=True)
-        threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="zipwinner-server-out").start()
+        self._reader = threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="zipwinner-server-out")
+        self._reader.start()
+
+    def wait_read(self, timeout: float = 10.0) -> None:
+        """After the process ended: wait until its last lines are read and `state` says how it ended."""
+        reader = getattr(self, "_reader", None)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout)
 
     def _read(self, proc: subprocess.Popen) -> None:
         with open(self.log_path, "a", encoding="utf-8", errors="replace") as log:
@@ -168,6 +177,7 @@ class LogTail:
                 self.pos, self.inode = st.st_size, st.st_ino
             except OSError:
                 pass
+        self.start = self.pos                         # where this run's part of the file begins
 
     def read(self, limit: int = 400) -> list[str]:
         if self.path is None:
@@ -259,6 +269,76 @@ class Api:
         except (urllib.error.URLError, OSError, ValueError):
             full = None
         return full if isinstance(full, dict) else newest
+
+
+# ------------------------------------------------------------------------------------------------ out of page-locked memory
+#: the engine's words when the OS gave it no more page-locked RAM (engine/include/strata/core/pin_budget.hpp pin_exhausted_hint)
+PIN_EXHAUSTED = re.compile(r"\[pinned-memory-exhausted\]|mapped staging allocation failed")
+PIN_HINT = re.compile(r"start again with STRATA_ARENA_PIN_GIB=(\d+)")
+PIN_STEP_GIB = 4                     # less locked per second try when the engine named no value
+PIN_FLOOR_GIB = 4
+
+
+def log_size(path: Path | None) -> int:
+    try:
+        return Path(path).stat().st_size if path else 0
+    except OSError:
+        return 0
+
+
+def recent_text(srv: ServerProcess | None, engine_log: Path | None = None, since: int = 0, tail_bytes: int = 256 << 10) -> str:
+    """The server's last lines and what the engine wrote to its log since `since` (its size when this start began; serve appends
+    every start to the same file, so an earlier start's words are left out): where a failed start says why."""
+    parts = [ln.text for ln in srv.tail(400)] if srv is not None else []
+    if engine_log is not None:
+        try:
+            with open(engine_log, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                if size < since:                      # a new file
+                    since = 0
+                f.seek(max(since, size - tail_bytes))
+                parts.append(f.read().decode("utf-8", "replace"))
+        except OSError:
+            pass
+    return "\n".join(parts)
+
+
+def safer_pin(text: str, current: int | None, limit_gib: float = 0.0) -> int | None:
+    """After a start that ran out of page-locked RAM: the STRATA_ARENA_PIN_GIB to start again with.  The engine's own value (what it
+    pinned, less 2 GiB) when it is lower than the cap it had; else PIN_STEP_GIB under that cap (or 2 GiB under the driver's limit when
+    there was none).  None when the start did not end that way, or when nothing above PIN_FLOOR_GIB is left to try."""
+    if not PIN_EXHAUSTED.search(text or ""):
+        return None
+    hints = [int(h) for h in PIN_HINT.findall(text)]
+    if hints and hints[-1] >= PIN_FLOOR_GIB and (current is None or hints[-1] < current):
+        return hints[-1]
+    if current:
+        nxt = current - PIN_STEP_GIB
+    elif limit_gib > 0:
+        nxt = int(limit_gib) - 2
+    else:
+        return None
+    return nxt if nxt >= PIN_FLOOR_GIB else None
+
+
+def pin_of(config: dict | None) -> int | None:
+    """The STRATA_ARENA_PIN_GIB a run config gives the engine (a number above 0), else None."""
+    v = str(((config or {}).get("env") or {}).get("STRATA_ARENA_PIN_GIB", "")).strip()
+    return int(v) if v.isdigit() and int(v) > 0 else None
+
+
+def set_config_env(config_path: Path, values: dict) -> dict:
+    """Put these engine environment values into the run config (written in place, atomically); the new config."""
+    config_path = Path(config_path)
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    env = dict(cfg.get("env") or {})
+    env.update({str(k): str(v) for k, v in values.items()})
+    cfg["env"] = env
+    tmp = config_path.with_name(config_path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    os.replace(tmp, config_path)
+    return cfg
 
 
 # ------------------------------------------------------------------------------------------------ loading

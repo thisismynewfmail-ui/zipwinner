@@ -73,6 +73,7 @@ FORM = [
         ("gpus", "Cards to use: 'all' or a list like 0,1", "text", None),
         ("layer_split", "Layer split: 'auto' or the first layer of each later card (e.g. 20)", "text", None),
         ("vram_reserve_mib", "Video memory kept free per card (MiB)", "int", None),
+        ("pin_gib", "Locked RAM for the experts in GiB (AMD on Linux; 0 = auto: 2 GiB under the driver's limit)", "int", None),
         ("split_overlap", "Overlap the cards' work (STRATA_SPLIT_OVERLAP)", "switch", None),
         ("hc_persist", "One-kernel hyper-connection read on RX 6000 (STRATA_HC_PERSIST)", "switch", None),
         ("pipeline_windows", "Pipeline windows across the cards (experimental on RX 6000)", "switch", None),
@@ -208,6 +209,8 @@ class ZipWinnerApp(App):
         self.last_output_len = 0
         self.autostart = self.settings.autostart if autostart is None else autostart
         self.bench_running = False
+        self.run_cfg: dict = {}                  # the run config the server was started with
+        self.pin_retry: int | None = None        # the locked-RAM value of this start's second try (saved once it is ready)
 
     # ------------------------------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -544,6 +547,8 @@ class ZipWinnerApp(App):
             self.call_from_thread(self.notify, "The model is prepared. Press Start (s) to serve it.")
             return
         cfg = prepared.config
+        self.run_cfg = dict(cfg or {})
+        self.pin_retry = None
         logs = S.data_dir() / "logs"
         self.server = R.ServerProcess(prepared.config_path, host=settings.host, port=settings.port, log_path=logs / "server.log",
                                       on_line=self._server_line)
@@ -559,6 +564,45 @@ class ZipWinnerApp(App):
         except OSError as e:
             self.call_from_thread(self._set_phase, "failed")
             self.call_from_thread(self.log_line, "zipwinner", f"the server could not start: {e}", "error")
+
+    def _retry_pin(self, srv: R.ServerProcess) -> bool:
+        """The start ended because the graphics driver gave the engine no more page-locked RAM: start once more with less of the
+        expert arena locked (runner.safer_pin).  False: not that failure, already tried, or nothing lower to try."""
+        if self.pin_retry is not None or self.cancel.is_set():
+            return False
+        # (no wait for the reader thread here: "failed" is set after its last line is read, and it may be waiting on this thread)
+        log = Path(self.run_cfg["log"]) if self.run_cfg.get("log") else None
+        since = self.engine_tail.start if self.engine_tail is not None else 0
+        before = R.pin_of(self.run_cfg)
+        gib = R.safer_pin(R.recent_text(srv, log, since), before, getattr(self.machine, "pin_limit_gib", 0.0) or 0.0)
+        if gib is None:
+            return False
+        try:
+            self.run_cfg = R.set_config_env(srv.config_path, {"STRATA_ARENA_PIN_GIB": gib, "STRATA_PIN_RESERVE_MIB": P.PIN_RESERVE_MIB})
+        except (OSError, ValueError) as e:
+            self.log_line("zipwinner", f"could not change the run config for a second try: {e}", "error")
+            return False
+        self.pin_retry = gib
+        self.log_line("zipwinner", f"the graphics driver gave the engine no more locked RAM: starting again with {gib} GiB of the experts "
+                                   f"locked (was {f'{before} GiB' if before else 'all of them'})", "warn")
+        self.engine_tail = R.LogTail(log)
+        self.vram_before = self._vram_used_gib()
+        self.load_started = time.time()
+        self._set_phase("loading")
+        try:
+            srv.start()
+        except OSError as e:
+            self._set_phase("failed")
+            self.log_line("zipwinner", f"the server could not start: {e}", "error")
+        return True
+
+    def _keep_pin(self, gib: int) -> None:
+        """A second try with less locked RAM worked: keep that value (Settings > Graphics cards), so the next start needs no retry."""
+        self.pin_retry = 0
+        self.settings.pin_gib = int(gib)
+        self._save_settings_quietly()
+        self.replan()
+        self.log_line("zipwinner", f"saved: {gib} GiB of locked RAM for the experts from now on (Settings > Graphics cards; 0 = auto)", "ok")
 
     def _vram_used_gib(self) -> float | None:
         if self.plan is None:
@@ -649,8 +693,9 @@ class ZipWinnerApp(App):
             self.log_line("engine", line, R.level_of(line))
         srv = self.server
         if srv is not None and srv.state == "failed" and self.phase not in ("failed", "offline"):
-            self._set_phase("failed")
-            self.notify("The server stopped. The Logs tab has its last lines.", severity="error", timeout=15)
+            if not self._retry_pin(srv):
+                self._set_phase("failed")
+                self.notify("The server stopped. The Logs tab has its last lines.", severity="error", timeout=15)
         elif srv is not None and srv.state == "stopped" and self.phase not in ("offline", "stopping"):
             self._set_phase("offline")
         if self.phase == "loading" and srv is not None:
@@ -658,6 +703,8 @@ class ZipWinnerApp(App):
                 self.log_line("zipwinner", "the model is loaded; the endpoint answers at " + ", ".join(self.endpoint_urls()), "ok")
                 self.notify("Ready: " + self.endpoint_urls()[0])
                 self._set_phase("idle")
+                if self.pin_retry:
+                    self._keep_pin(self.pin_retry)
             else:
                 frac = R.load_fraction(engine_lines) if engine_lines else None
                 vram_now = sum((g.get("mem_used") or 0) for g in (gpus or [])) / (1 << 30) if gpus else None
@@ -836,7 +883,7 @@ class ZipWinnerApp(App):
     def action_save_settings(self) -> None:
         changes, problems = self._form_values()
         restart = {"host", "port", "require_api_key", "api_key", "model_alias", "context", "kv", "profile", "parallel", "mtp", "mtp_source", "mtp_k",
-                   "prefill_chunk", "gpus", "layer_split", "vram_reserve_mib", "split_overlap", "hc_persist", "pipeline_windows", "vision",
+                   "prefill_chunk", "gpus", "layer_split", "vram_reserve_mib", "pin_gib", "split_overlap", "hc_persist", "pipeline_windows", "vision",
                    "vision_device", "vision_tokens", "mmproj", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
                    "repetition_penalty", "chat_template", "extra_args", "extra_env", "effort"}
         changed = {k for k, v in changes.items() if getattr(self.settings, k) != v}

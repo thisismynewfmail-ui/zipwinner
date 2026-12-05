@@ -33,6 +33,16 @@ GGUF_BUILD = QF.GGUF_BUILD
 DISPLAY_EXTRA_MIB = 512            # a card that drives the desktop: this much more kept free (MATE and its compositor; ESTIMATE)
 PROMPT_GIB_PER_1K = 0.75           # the prompt path's buffers per card per 1,024-token chunk (1.5 GB at 2,048: docs/MULTI_GPU.md "Limits")
 VISION_GPU_GIB = qwen4_fit.VISION_GPU_GIB
+LINUX = sys.platform.startswith("linux")
+# Page-locked RAM, AMD on Linux.  The engine registers its whole expert arena with the driver until the driver refuses, and keeps no
+# headroom there (engine/include/strata/core/pin_budget.hpp: "Linux off", as NVIDIA's Linux driver has no ceiling).  amdgpu has one,
+# about half the RAM: on 2x RX 6800 with 64 GB the arena took ~31 GiB and the second card's buffers then got none ("layer split, stage 2:
+# verify: mapped staging allocation failed [pinned-memory-exhausted] ... start again with STRATA_ARENA_PIN_GIB=29").  So the arena is
+# capped PIN_MARGIN_GIB under the driver's limit (the engine's own advice: what it pinned, less 2) and the engine keeps its Windows
+# headroom for the buffers allocated after the arena.
+PIN_MARGIN_GIB = 2
+PIN_RESERVE_MIB = 640              # STRATA_PIN_RESERVE_MIB: the engine's Windows default (640 MiB held while the arena pins, then given back)
+PIN_MIN_GIB = 4
 
 
 @dataclass
@@ -97,6 +107,9 @@ class Plan:
     fits: bool = True                # every weight on the cards (the fast case)
     vram_total_gib: float = 0.0
     vram_need_gib: float = 0.0
+    pin_gib: int | None = None       # STRATA_ARENA_PIN_GIB: how much of the expert arena is page-locked for the cards (None: no cap)
+    pin_limit_gib: float = 0.0       # what the graphics driver lets a program lock (AMD on Linux), 0 = no such limit known
+    arena_gib: float = 0.0           # the experts' RAM copy
     ram_need_gib: float = 0.0
     disk_need_gb: float = 0.0
     notes: list = field(default_factory=list)
@@ -231,7 +244,23 @@ def make_plan(model: gguf_scan.Model, machine, settings: Settings, *, models_dir
         extra += ["--pipeline-windows", "2"]          # NVIDIA / Arc opt-in, default on RDNA4; RX 6000 not measured
     if slots > 1:
         env["STRATA_PIPED_CONCURRENT"] = "1"          # 2x V100, Qwen4: writers 29-47 tok/s while a long prompt is read, was 9-33 (docs/QWEN4_35B.md)
+    # page-locked RAM for the expert arena (AMD on Linux; see PIN_MARGIN_GIB)
+    arena_gib = (model.expert_bytes or 0) / GIB
+    amd_linux = LINUX and bool(cards) and all(c.vendor == "amd" for c in cards)
+    pin_limit = float(getattr(machine, "pin_limit_gib", 0.0) or 0.0) if amd_linux else 0.0
+    if amd_linux and (settings.pin_gib > 0 or pin_limit > 0):
+        cap = int(settings.pin_gib) if settings.pin_gib > 0 else max(PIN_MIN_GIB, int(pin_limit) - PIN_MARGIN_GIB)
+        env["STRATA_ARENA_PIN_GIB"] = str(cap)
+        env["STRATA_PIN_RESERVE_MIB"] = str(PIN_RESERVE_MIB)
     env.update(settings.env_pairs())
+    pin_raw = str(env.get("STRATA_ARENA_PIN_GIB", "")).strip()
+    pin_gib = int(pin_raw) if pin_raw.isdigit() and int(pin_raw) > 0 else None       # ("0": the whole arena, no cap)
+    if pin_gib and arena_gib > pin_gib:
+        notes.append(f"the experts' copy in RAM is {arena_gib:.1f} GiB and the graphics driver lets a program lock about {pin_limit:.0f} GiB: "
+                     f"{pin_gib} GiB of it is locked for the cards, the rest is read through a staging buffer (a little slower)"
+                     if pin_limit > 0 else
+                     f"{pin_gib} GiB of the experts' {arena_gib:.1f} GiB copy in RAM is locked for the cards (your setting); "
+                     "the rest is read through a staging buffer")
     if settings.extra_args.strip():
         import shlex  # noqa: PLC0415
         try:
@@ -253,6 +282,7 @@ def make_plan(model: gguf_scan.Model, machine, settings: Settings, *, models_dir
                 mtp_k=int(settings.mtp_k), mtp_source=src if mtp != "off" else None, vision=bool(mmproj), mmproj=mmproj,
                 vision_device="gpu" if vision_gpu else "cpu", reserve_mib=int(reserve_first), reserve_later_mib=reserve_later, env=env, extra_args=extra,
                 sampling=sampling, sampling_source=src_words, fits=fits, vram_total_gib=round(vram_total, 2), vram_need_gib=round(need, 2),
+                pin_gib=pin_gib, pin_limit_gib=round(pin_limit, 2), arena_gib=round(arena_gib, 2),
                 ram_need_gib=round(ram_need, 1), disk_need_gb=round(disk, 1), notes=notes, warnings=warnings, blockers=blockers)
     return plan
 
@@ -359,7 +389,8 @@ def describe(plan: Plan) -> list[str]:
     lines = []
     cards = ", ".join(f"GPU {c.index} {c.name} ({c.vram_gib:.0f} GB{', desktop' if c.display else ''})" for c in plan.cards) or "none"
     lines.append(f"Cards: {cards}" + (" - layer split, each card holds its own layers" if len(plan.cards) > 1 else ""))
-    lines.append(f"Context: {plan.context:,} tokens ({plan.kv} K/V)" + (" - chosen to keep every weight on the cards" if plan.context_auto else "")
+    lines.append(f"Context: {plan.context:,} tokens ({plan.kv} K/V)" + ((" - chosen to keep every weight on the cards" if plan.fits else " - the smallest, as the weights do not all fit on the cards")
+                    if plan.context_auto else "")
                  + (f", {plan.per_request_context:,} per request" if plan.slots > 1 else ""))
     lines.append(f"Requests at once: {plan.slots}" + (" (fastest single answer)" if plan.slots == 1 else " (more total tokens per second, each answer slower)"))
     lines.append(f"Draft layer (MTP): {plan.mtp}" + (f", {plan.mtp_k} tokens per step, from {MTP_SOURCE_WORDS.get(plan.mtp_source, plan.mtp_source)}"
@@ -368,8 +399,14 @@ def describe(plan: Plan) -> list[str]:
     lines.append(f"Prompt chunk: {plan.prefill:,} tokens; video memory kept free: {plan.reserve_mib} MiB" +
                  (f" (later cards {plan.reserve_later_mib} MiB)" if plan.reserve_later_mib is not None else ""))
     lines.append(f"Video memory: about {plan.vram_need_gib:.1f} of {plan.vram_total_gib:.1f} GiB (estimate)" + ("" if plan.fits else " - does not all fit"))
-    if plan.env:
-        lines.append("Speed switches: " + " ".join(f"{k}={v}" for k, v in plan.env.items()))
+    if plan.pin_gib:
+        lines.append(f"Locked RAM for the experts: at most {plan.pin_gib} GiB" +
+                     (f" of their {plan.arena_gib:.1f} GiB" if plan.arena_gib else "") +
+                     (f"; the graphics driver allows about {plan.pin_limit_gib:.1f} GiB" if plan.pin_limit_gib else ""))
+    memory = {"STRATA_ARENA_PIN_GIB", "STRATA_PIN_RESERVE_MIB"}
+    switches = {k: v for k, v in plan.env.items() if k not in memory}
+    if switches:
+        lines.append("Speed switches: " + " ".join(f"{k}={v}" for k, v in switches.items()))
     if plan.sampling:
         lines.append(f"Sampling: {', '.join(f'{k} {v}' for k, v in plan.sampling.items())} - from {plan.sampling_source}")
     else:

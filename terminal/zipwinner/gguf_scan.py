@@ -326,6 +326,7 @@ class FileInfo:
     has_token_embd: bool = False
     ple_bytes: int = 0                    # per_layer_token_embd.weight (read from RAM by the engine, never put on a card)
     mtp_bytes: int = 0                    # the in-file draft block blk.<trunk>.* (the drafter runtime is built from it)
+    expert_bytes: int = 0                 # the trunk's routed experts (*_exps.*): the engine's expert arena in RAM
     chat_template: str | None = None
     chat_templates: dict = field(default_factory=dict)   # named templates: tokenizer.chat_template.<name>
     sampling: dict = field(default_factory=dict)          # the server's names, from general.sampling.*
@@ -460,6 +461,8 @@ def read_file(path: str | os.PathLike) -> FileInfo:
             info.ple_bytes += t.nbytes or 0
         elif mtp_prefix and t.name.startswith(mtp_prefix):
             info.mtp_bytes += t.nbytes or 0
+        elif "_exps." in t.name:
+            info.expert_bytes += t.nbytes or 0
     mix: dict[str, int] = {}
     for t in h.tensors:
         mix[t.type_name] = mix.get(t.type_name, 0) + 1
@@ -542,6 +545,11 @@ class Model:
     @property
     def ple_bytes(self) -> int:
         return sum(i.ple_bytes for i in self.infos)
+
+    @property
+    def expert_bytes(self) -> int:
+        """The routed experts of the trunk: what the engine keeps in RAM as its expert arena (and pins for the cards)."""
+        return sum(i.expert_bytes for i in self.infos)
 
     @property
     def mtp_shard(self):

@@ -21,6 +21,7 @@ def fake_sys(root: Path, cards=(("0000:0b:00.0", 128, "0x73bf", "0xc3", True), (
         _w(nodes / str(i) / "mem_banks" / "0" / "properties", "heap_type 1\nsize_in_bytes 17163091968\n")
         pci = sys_ / "devices" / "pci0000:00" / "0000:00:01.1" / bdf
         for name, value in (("device", dev), ("revision", rev), ("mem_info_vram_total", "17163091968"), ("mem_info_vram_used", "1073741824"),
+                            ("mem_info_gtt_total", "33715493888"),
                             ("current_link_speed", "16.0 GT/s PCIe"), ("current_link_width", "16"), ("gpu_busy_percent", "7")):
             _w(pci / name, value + "\n")
         render = pci / "drm" / f"renderD{minor}"
@@ -42,6 +43,27 @@ def test_two_rx6800_are_found_named_and_numbered(tmp_path):
     assert all(c.name == "Radeon RX 6800" and c.arch == "gfx1030" for c in cards)
     assert cards[0].vram_gib == 15.98 and cards[0].pcie == "PCIe 4.0 x16"
     assert cards[0].pci == "0000:0b:00.0" and cards[0].display is True and cards[1].display is False
+    assert cards[0].gtt_gib == 31.4 and cards[1].gtt_gib == 31.4                # amdgpu's GTT pool: half of 62.8 GiB
+
+
+def test_the_drivers_page_locked_limit(tmp_path):
+    """What amdgpu lets the engine lock for the cards: the smaller of the kernel's TTM page limit and the GTT pools, half the RAM
+    when neither is readable; nothing for NVIDIA."""
+    sys_ = fake_sys(tmp_path)
+    assert H.ttm_limit_gib(str(sys_)) == 0.0                                   # not there: unknown
+    _w(sys_ / "module" / "ttm" / "parameters" / "pages_limit", "8231321\n")    # 31.4 GiB of 4 KiB pages
+    assert round(H.ttm_limit_gib(str(sys_)), 1) == 31.4
+    m = H.Machine(ram_gib=62.8, ttm_limit_gib=47.1)
+    m.cards = [H.Card(0, "amd", "Radeon RX 6800", "gfx1030", 15.98, gtt_gib=31.4), H.Card(1, "amd", "Radeon RX 6800", "gfx1030", 15.98, gtt_gib=31.4)]
+    assert m.pin_limit_gib == 31.4
+    m.ttm_limit_gib = 20.0
+    assert m.pin_limit_gib == 20.0
+    m.ttm_limit_gib = 0.0
+    for c in m.cards:
+        c.gtt_gib = 0.0
+    assert m.pin_limit_gib == 31.4                                             # half the RAM
+    m.cards = [H.Card(0, "nvidia", "RTX 3090", "8.6", 24.0)]
+    assert m.pin_limit_gib == 0.0
 
 
 def test_cpu_and_memory_files(tmp_path):

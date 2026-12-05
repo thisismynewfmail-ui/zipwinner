@@ -111,16 +111,42 @@ def cmd_serve(a, s: S.Settings) -> int:
     except PR.PrepareError as e:
         print(f"could not prepare the model: {e}")
         return 1
+    retry = {"gib": None, "saved": False}
+
     def show(line) -> None:
         print(line.text, flush=True)
         if line.text.startswith("ready:"):
             urls = ([f"http://{ip}:{s.port}/v1" for ip in H.lan_addresses()] if s.host in ("0.0.0.0", "::", "") else []) + \
                    [f"http://127.0.0.1:{s.port}/v1"]
             print("Endpoint (OpenAI and LM Studio): " + "  ".join(urls) + "\nCtrl+C stops it.", flush=True)
+            if retry["gib"] and not retry["saved"]:
+                retry["saved"] = True
+                kept = S.load()                     # (not this run's --port or --host)
+                kept.pin_gib = retry["gib"]
+                S.save(kept)
+                print(f"Saved: {retry['gib']} GiB of locked RAM for the experts from now on (the pin_gib setting; 0 = auto).", flush=True)
+    engine_log = Path(prepared.config["log"]) if (prepared.config or {}).get("log") else None
+    cfg = prepared.config or {}
     srv = R.ServerProcess(prepared.config_path, host=s.host, port=s.port, log_path=S.data_dir() / "logs" / "server.log", on_line=show)
-    srv.start()
-    while srv.running() and not stop.is_set():
-        time.sleep(0.5)
+    while True:
+        since = R.log_size(engine_log)
+        srv.start()
+        while srv.running() and not stop.is_set():
+            time.sleep(0.5)
+        if stop.is_set():
+            break
+        srv.wait_read()
+        if srv.state != "failed" or retry["gib"] is not None:
+            break
+        # the engine ran out of page-locked RAM: once more with less of the expert arena locked (and the value saved once it works)
+        before = R.pin_of(cfg)
+        gib = R.safer_pin(R.recent_text(srv, engine_log, since), before, machine.pin_limit_gib)
+        if gib is None:
+            break
+        retry["gib"] = gib
+        cfg = R.set_config_env(prepared.config_path, {"STRATA_ARENA_PIN_GIB": gib, "STRATA_PIN_RESERVE_MIB": P.PIN_RESERVE_MIB})
+        print(f"The graphics driver gave the engine no more locked RAM: starting again with {gib} GiB of the experts locked "
+              f"(was {f'{before} GiB' if before else 'all of them'}).", flush=True)
     if srv.running():
         print("stopping the server ...", flush=True)
         srv.stop()

@@ -141,6 +141,21 @@ The model's per-layer embedding table stays in RAM (the engine reads it from the
 With the context on "auto", ZipWinner picks the largest context that keeps every weight on the cards; the Plan tab shows the
 estimate, and the engine measures the cards itself when it starts.
 
+**Which file.** Every weight on the cards is the fast case. The model's experts are most of it: 40 layers of 256 experts, about
+32 billion weights. In a 4-bit file (Q4_K_M) they are about 18 GiB and fit on the two cards with room for context. In an 8-bit
+file (Q8_0) they are about 32 GiB and do not fit, so part of every answer is read from RAM, which is slower. These sizes are
+arithmetic from the model's shape, not measurements; the Plan tab shows the estimate for your file.
+
+**Locked RAM.** The engine keeps a copy of the experts in RAM and locks it, so the cards can read it directly. On Linux the AMD
+driver lets a program lock about half the RAM: about 31 GiB on a 64 GB PC. The engine locks until the driver refuses and, on
+Linux, keeps nothing back. With an expert copy that large, the second card's buffers got nothing, and the start ended with
+`mapped staging allocation failed [pinned-memory-exhausted]`. So ZipWinner locks at most 2 GiB under the driver's limit (29 GiB
+on a 64 GB PC; the Plan tab shows it) and has the engine hold 640 MiB back while it locks. If a start still runs out, ZipWinner
+starts once more with the engine's own value and saves that value in Settings > Graphics cards ("Locked RAM for the experts",
+0 = auto). Experts that are not locked are read through a staging buffer, which is a little slower. The kernel option
+`ttm.pages_limit` raises the driver's limit. That is a system setting; [STRIX_HALO.md](STRIX_HALO.md) shows the one Strata's
+maintainers use on a 128 GB machine. ZipWinner reads the limit at each start.
+
 ## Speed
 
 **What to expect.** Nobody has measured Qwen4-35B-A3B on RX 6800 cards yet, so ZipWinner gives no number for them. What is
@@ -186,7 +201,7 @@ typo, a number out of range) is refused with a sentence at the top of the Settin
 | Models | The models folder; start the last model when ZipWinner opens |
 | Endpoint | Listen on every network or this computer only; the port (8080); require an API key; the key; the model id apps see; show the answer being written |
 | Context and speed | Context (auto, 8K to 256K); context memory format (int8, fp16, k8v4, q4_0); speed profile (single or multi); requests at once (multi); the draft layer (on, auto, off), where it comes from (the model's own block, an MTP file beside it, or Qwen's base model as Strata's setup does) and tokens per step; the prompt chunk; the thinking effort for requests that name none |
-| Graphics cards | Which cards; the layer split; video memory kept free per card; overlap the cards' work; the RX 6000 hyper-connection kernel; pipeline windows (experimental on RX 6000) |
+| Graphics cards | Which cards; the layer split; video memory kept free per card; the locked RAM for the experts (0 = auto: 2 GiB under the driver's limit); overlap the cards' work; the RX 6000 hyper-connection kernel; pipeline windows (experimental on RX 6000) |
 | Pictures | Pictures on or off; the reader on the CPU or a card; tokens per picture; which mmproj file |
 | Sampling | Temperature, top-p, top-k, min-p, presence penalty, repetition penalty (empty: the model's own); the chat template (empty: the GGUF's own, `name:<x>` a named one in the GGUF, or a `.jinja` file) |
 | Advanced | More engine options and environment variables, as typed |
@@ -202,7 +217,7 @@ radeon, matrix), and Textual's built-in themes are offered too.
 | Command | What it does |
 | --- | --- |
 | `zipwinner` | The screen |
-| `zipwinner serve [MODEL]` | Prepares and serves a model, printing the log; Ctrl+C stops it |
+| `zipwinner serve [MODEL]` | Prepares and serves a model, printing the log; Ctrl+C stops it. `--port` and `--host` change the address for this run only |
 | `zipwinner models` | Lists the models in the models folder |
 | `zipwinner plan [MODEL]` | Shows what a start would do; changes nothing |
 | `zipwinner bench` | The speed test against the running endpoint (`--slots`, `--rounds`, `--max-tokens`, `--json FILE`) |
@@ -230,6 +245,7 @@ radeon, matrix), and Textual's built-in themes are offered too.
 | "/dev/kfd is missing" | The amdgpu driver with compute support is not loaded: update the kernel in Linux Mint's Update Manager and restart |
 | "no AMD or NVIDIA graphics card was found" | Check that the cards show in `lspci`; ZipWinner needs a card the engine supports |
 | The model and context do not fit | Choose a smaller context or the k8v4 or q4_0 context memory format; the engine keeps experts that do not fit in RAM, which is slower |
+| "mapped staging allocation failed [pinned-memory-exhausted]" | The AMD driver gave the engine no more locked RAM. ZipWinner starts once more with less locked and keeps the value that works; you can set it in Settings > Graphics cards > "Locked RAM for the experts" (see [Locked RAM](#the-two-cards)) |
 | The server log says "Address already in use" | Another program uses port 8080: stop it, or change the port in Settings |
 | Other computers cannot connect | Listen on "every network" in Settings, and allow the port in the firewall (`sudo ufw allow 8080/tcp`) |
 | The server stopped | The Logs tab and `~/.local/share/zipwinner/logs/` have its last lines |
