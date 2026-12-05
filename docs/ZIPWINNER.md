@@ -202,7 +202,7 @@ radeon, matrix), and Textual's built-in themes are offered too.
 | Command | What it does |
 | --- | --- |
 | `zipwinner` | The screen |
-| `zipwinner serve [MODEL]` | Prepares and serves a model, printing the log; Ctrl+C stops it |
+| `zipwinner serve [MODEL]` | Prepares and serves a model, printing the log; Ctrl+C stops it. `--port` and `--host` change the address for this run only |
 | `zipwinner models` | Lists the models in the models folder |
 | `zipwinner plan [MODEL]` | Shows what a start would do; changes nothing |
 | `zipwinner bench` | The speed test against the running endpoint (`--slots`, `--rounds`, `--max-tokens`, `--json FILE`) |
