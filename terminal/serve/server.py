@@ -38,6 +38,7 @@ import base64
 import hashlib
 import hmac
 import codecs
+import ipaddress
 import json
 import math
 import os
@@ -320,6 +321,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
+from serve.server_parts import lmstudio  # noqa: E402  (opt-in: the run config's "lmstudio_api")
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
@@ -4644,6 +4646,8 @@ class Service:
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
+        self.api_monitor_local = False                   # the config's "api_monitor_local": the monitor only on this PC
+        self.lmstudio_api = None                         # the config's "lmstudio_api" (serve/server_parts/lmstudio.py)
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -7908,9 +7912,40 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
+        def _monitor_here(self) -> bool:
+            """The request monitor answers this request: always, unless "api_monitor_local" keeps it to this PC."""
+            if not getattr(svc, "api_monitor_local", False):
+                return True
+            try:
+                addr = ipaddress.ip_address(str(self.client_address[0]).split("%")[0])
+            except ValueError:
+                return False
+            mapped = getattr(addr, "ipv4_mapped", None)       # ::ffff:127.0.0.1 from a dual-stack socket
+            return (mapped or addr).is_loopback
+
+        def _lmstudio_models(self, path):
+            """GET /api/v0/models and /api/v0/models/{id} (opt-in "lmstudio_api"): LM Studio's model list."""
+            ctx = svc.reported_ctx()
+            loaded = svc.loaded()
+            listing = lmstudio.models_list(svc.model_names(), svc.lmstudio_api, loaded=loaded, context=ctx,
+                                           vision=svc.has_vision())
+            if path == lmstudio.MODELS:
+                self._json(200, listing)
+                return
+            asked = unquote(path[len(lmstudio.MODELS) + 1:])
+            item = next((m for m in listing["data"] if m["id"] == asked), None)
+            if item is None:
+                self._json(404, {"error": {"message": f"The model '{asked}' does not exist",
+                                           "type": "invalid_request_error", "param": "model", "code": "model_not_found"}})
+            else:
+                self._json(200, item)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if getattr(svc, "lmstudio_api", None) is not None and path.startswith("/api/v0/") and \
+                    self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
@@ -8181,7 +8216,7 @@ def make_handler(svc: Service):
                                                         "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
-            if path == "/api/requests" and svc.api_monitor:
+            if path == "/api/requests" and svc.api_monitor and self._monitor_here():
                 if self._authorized():
                     request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
                     records = svc.request_records(request_id)
@@ -8211,7 +8246,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                 return
-            if path == "" or (path == "/api-monitor" and svc.api_monitor):
+            if path == "" or (path == "/api-monitor" and svc.api_monitor and self._monitor_here()):
                 body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -8323,6 +8358,10 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif getattr(svc, "lmstudio_api", None) is not None and \
+                    (path == lmstudio.MODELS or path.startswith(lmstudio.MODELS + "/")):
+                if self._authorized():
+                    self._lmstudio_models(path)
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -8337,6 +8376,13 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+            self.lmstudio_stats = False
+            lm = getattr(svc, "lmstudio_api", None) is not None   # opt-in: LM Studio's routes (server_parts/lmstudio.py)
+            if lm and path in lmstudio.POST_ALIASES:
+                self.lmstudio_stats = path == "/api/v0/chat/completions"
+                self.lmstudio_started = time.monotonic()
+                path = lmstudio.POST_ALIASES[path]
+            text_completion = lm and path == lmstudio.TEXT_COMPLETION
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
             if path == "/settings":
@@ -8378,7 +8424,7 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses") or text_completion:
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -8443,7 +8489,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") or text_completion:
                     check_model = getattr(svc, "check_model", None)
                     if callable(check_model):
                         model_err = check_model(req)
@@ -8452,7 +8498,7 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses") or text_completion:
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -8475,6 +8521,11 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif text_completion:
+                    self._text_completion(req)
+                elif lm and path == lmstudio.EMBEDDINGS:
+                    self._json(501, {"error": {"type": "invalid_request_error", "code": "embeddings_unavailable",
+                                               "message": lmstudio.NO_EMBEDDINGS}})
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
@@ -8794,6 +8845,65 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
+        def _lmstudio_whole(self, chunks):
+            """A whole chat reply with LM Studio's stats, model_info and runtime (POST /api/v0/chat/completions)."""
+            mark = [None]
+            body = openai_collect(lmstudio.timed(chunks, mark))
+            return lmstudio.with_stats(body, svc.lmstudio_api, context=svc.reported_ctx(),
+                                       started=getattr(self, "lmstudio_started", time.monotonic()), first_at=mark[0],
+                                       ended=time.monotonic(),
+                                       engine_version=(getattr(svc.engine, "info", None) or {}).get("version"))
+
+        def _text_completion(self, req):
+            """POST /v1/completions and /api/v0/completions (opt-in "lmstudio_api"): the prompt as written - no chat
+            template, no thinking block, no tools - answered as OpenAI's text_completion object, streamed or whole."""
+            prompt = lmstudio.completion_prompt(req)
+            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+            bias_api.normalize(req.get("logit_bias"), n_vocab)
+            stop_strings(req)                                 # a bad stop is a 400 before anything is sent
+            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            refuse_for_split(svc.engine, req)
+            bias_api.validate_request(req, svc.engine, n_vocab)
+            svc.load()
+            limit = token_limit(req.get("max_tokens"), "max_tokens") or 0
+            ids = svc.tok.encode(prompt, parse_special=True)
+            ctx = svc.engine.max_context
+            if ctx <= 0:                                      # as Service.prepare: starting, or the last known context
+                ctx = 0 if getattr(svc.engine, "starting", False) else getattr(svc.engine, "known_ctx", 0)
+                if ctx <= 0:
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            max_new = lmstudio.completion_room(len(ids), limit, ctx, fit=svc.fit_max_tokens)
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            svc.embeddings.path = None                        # (as Service.prepare: a text completion has no pictures)
+            svc.embeddings.keys = None
+            chunks = self._capture(openai_chunks(svc, req, ids, False, None, max_new, cancel), "openai")
+            if not req.get("stream"):
+                return self._json(200, lmstudio.text_collect(chunks))
+            self._sse()
+            try:
+                for c in lmstudio.text_chunks(chunks):
+                    self.wfile.write(b": keep-alive\n\n" if c is None else
+                                     b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+            except OSError:
+                self._note(outcome="disconnected")
+                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                chunks.close()
+            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+                self._chat_failed(died_note(e))
+            except QueueWaitExpired as e:
+                self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+            except ValueError as e:                          # the engine's ERR after the stream started
+                self._chat_failed(str(e))
+            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                self._chat_failed(str(e))
+            except ClientGone:
+                raise
+            except Exception:                                # no silent end: the client would take it for a whole answer
+                self._chat_failed(self._stream_crashed())
+
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""
             if svc.model_arch != "hy4-flash":
@@ -8902,6 +9012,8 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
+                if getattr(self, "lmstudio_stats", False):    # opt-in: POST /api/v0/chat/completions adds its stats
+                    return self._json(200, self._lmstudio_whole(chunks))
                 return self._json(200, openai_collect(chunks))
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
@@ -10349,9 +10461,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    # opt-in: the monitor's pages and records answer only requests from this PC (other machines get a 404 there)
+    svc.api_monitor_local = cfg.get("api_monitor_local") is True
+    # opt-in: LM Studio's /api/v0 routes and the plain text /v1/completions (serve/server_parts/lmstudio.py)
+    svc.lmstudio_api = lmstudio.settings_of(cfg.get("lmstudio_api"))
+    if svc.lmstudio_api is not None:
+        print("[strata] LM Studio routes on: /api/v0/models, /api/v0/chat/completions, /api/v0/completions and "
+              "/v1/completions", flush=True)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
-              "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
+              "memory" + ("; only this PC can read them" if svc.api_monitor_local else
+                          "" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
               flush=True)
     if svc.cors_origins:
         print(f"[strata] CORS on /v1/* for {', '.join(svc.cors_origins)}"
